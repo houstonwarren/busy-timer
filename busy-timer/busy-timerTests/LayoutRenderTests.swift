@@ -80,19 +80,13 @@ final class LayoutRenderTests: XCTestCase {
         }
     }
 
-    /// Render the real arrangement's two sections without requiring a hardware fold.
-    func testTabletopTimerLayouts() throws {
-        guard #available(iOS 27.1, *) else { return }
-        let file = URL.temporaryDirectory.appending(path: "tabletop-layout-\(UUID()).json")
-        defer { try? FileManager.default.removeItem(at: file) }
-        let store = WorkoutStore(fileURL: file)
+    /// Render one fold layout of the timer through ready, running, and paused.
+    private func captureTimerPhases(
+        _ layout: (TimerView) -> some View, sizes: [(String, CGSize)], store: WorkoutStore
+    ) throws {
         let plan = WorkoutPlan(targetReps: 100, burpeeType: .sixCount, repsPerChime: 2)
         let start = Date(timeIntervalSinceReferenceDate: 0)
-
-        for (name, size) in [
-            ("opened-tabletop", CGSize(width: 669, height: 951)),
-            ("opened-tabletop-small", CGSize(width: 500, height: 720)),
-        ] {
+        for (name, size) in sizes {
             let engine = WorkoutEngine(plan: plan, autoTicks: false)
             for phase in ["ready", "running", "paused"] {
                 if phase == "running" {
@@ -102,12 +96,40 @@ final class LayoutRenderTests: XCTestCase {
                     engine.pause(now: start.addingTimeInterval(446.2))
                 }
                 try capture(
-                    TimerView(plan: plan, engine: engine).tabletopLayout
+                    layout(TimerView(plan: plan, engine: engine))
                         .environment(\.horizontalSizeClass, .regular)
                         .environment(\.verticalSizeClass, .regular),
                     size: size, name: "\(name)-\(phase)", store: store)
             }
         }
+    }
+
+    /// Render the real arrangement's two sections without requiring a hardware fold.
+    func testTabletopTimerLayouts() throws {
+        guard #available(iOS 27.1, *) else { return }
+        let file = URL.temporaryDirectory.appending(path: "tabletop-layout-\(UUID()).json")
+        defer { try? FileManager.default.removeItem(at: file) }
+        try captureTimerPhases(
+            { $0.tabletopLayout },
+            sizes: [
+                ("opened-tabletop", CGSize(width: 669, height: 951)),
+                ("opened-tabletop-small", CGSize(width: 500, height: 720)),
+            ],
+            store: WorkoutStore(fileURL: file))
+    }
+
+    /// Render the side-by-side timer at the opened display's full and bar-inset widths.
+    func testLandscapeTimerLayouts() throws {
+        guard #available(iOS 27.1, *) else { return }
+        let file = URL.temporaryDirectory.appending(path: "landscape-layout-\(UUID()).json")
+        defer { try? FileManager.default.removeItem(at: file) }
+        try captureTimerPhases(
+            { $0.landscapeLayout },
+            sizes: [
+                ("opened-landscape-timer", CGSize(width: 951, height: 669)),
+                ("opened-landscape-timer-inset", CGSize(width: 867, height: 669)),
+            ],
+            store: WorkoutStore(fileURL: file))
     }
 
     /// Resize one mounted timer; a running or paused workout must retain its interval and reps.
