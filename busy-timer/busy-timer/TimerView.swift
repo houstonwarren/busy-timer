@@ -3,10 +3,13 @@ import SwiftUI
 /// The live workout screen, read from the floor while standing: a giant
 /// countdown on top, the red clock bar under it, then the dot grid — one dot
 /// per rep, blue when done, red for the set the next chime asks for — and a
-/// large counter row. Only the dots resize as targets grow.
+/// large counter row. Only the dots resize as targets grow. On a wide,
+/// roomy screen the countdown grows to fill the left half and the dots
+/// take the right.
 struct TimerView: View {
     @Environment(WorkoutStore.self) private var workoutStore
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
 
     let plan: WorkoutPlan
 
@@ -60,11 +63,11 @@ struct TimerView: View {
         engine.phase == .ready ? 1 : engine.intervalFractionRemaining
     }
 
-    /// The same readout appears above progress in every layout.
+    /// The same readout appears above progress in the stacked layouts.
     private var readout: some View {
         VStack(alignment: .leading, spacing: 18) {
             statusHeader
-            countdownBlock
+            countdownBlock()
         }
     }
 
@@ -144,14 +147,55 @@ struct TimerView: View {
         .arrangementViewStyle(.split.axes(.vertical))
     }
 
+    /// Side by side on a wide, roomy screen such as the opened Duo in
+    /// landscape: a giant countdown and controls left, dots right. The split
+    /// lands on the fold when the device is folded like a book.
+    @available(iOS 27.1, *)
+    var landscapeLayout: some View {
+        ArrangementView {
+            GeometryReader { geometry in
+                VStack(alignment: .leading, spacing: 0) {
+                    statusHeader
+                    Spacer(minLength: 18)
+                    // two digits plus small tenths fill the pane's width; longer intervals shrink to fit
+                    countdownBlock(digitSize: min(geometry.size.width / 1.8, geometry.size.height / 2))
+                    Spacer(minLength: 18)
+                }
+                .padding(.horizontal, 24)
+                .padding(.vertical, 18)
+            }
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                controlBar
+            }
+            .paperBackground()
+        } secondary: {
+            repProgress
+                .padding(.horizontal, 24)
+                .padding(.vertical, 18)
+                .paperBackground()
+        }
+        .arrangementViewStyle(.split.axes(.horizontal))
+    }
+
+    /// Pick the layout from the fold and the window's shape.
+    @available(iOS 27.1, *)
+    @ViewBuilder
+    private func foldAwareLayout(in geometry: GeometryProxy) -> some View {
+        if geometry.reservedRegions(kind: .division).contains(where: {
+            $0.isActive && $0.frame.width > $0.frame.height
+        }) {
+            tabletopLayout
+        } else if horizontalSizeClass == .regular && geometry.size.width > geometry.size.height {
+            landscapeLayout
+        } else {
+            standardLayout
+        }
+    }
+
     var body: some View {
         GeometryReader { geometry in
-            if #available(iOS 27.1, *),
-                geometry.reservedRegions(kind: .division).contains(where: {
-                    $0.isActive && $0.frame.width > $0.frame.height
-                })
-            {
-                tabletopLayout
+            if #available(iOS 27.1, *) {
+                foldAwareLayout(in: geometry)
             } else {
                 standardLayout
             }
@@ -213,24 +257,26 @@ struct TimerView: View {
     }
 
     /// Keep the countdown legible; short windows scroll above the pinned controls.
-    private var countdownBlock: some View {
+    private func countdownBlock(digitSize: CGFloat = 104) -> some View {
         VStack(alignment: .leading, spacing: 0) {
             if engine.phase == .ready {
                 Text(Duration.seconds(plan.totalDuration), format: .time(pattern: .minuteSecond))
-                    .font(Theme.display(104))
+                    .font(Theme.display(digitSize))
                     .lineLimit(1)
-                    .minimumScaleFactor(0.7)
+                    .minimumScaleFactor(0.5)
                     .foregroundStyle(Theme.ink)
             } else {
                 // tenths ride the baseline small and grey: useful, not shouting
                 HStack(alignment: .firstTextBaseline, spacing: 2) {
                     Text("\(wholeSecondsRemaining)")
-                        .font(Theme.display(104))
+                        .font(Theme.display(digitSize))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.5)
                         .foregroundStyle(Theme.ink)
                         .contentTransition(.numericText(countsDown: true))
                         .animation(.linear(duration: 0.1), value: wholeSecondsRemaining)
                     Text(".\(tenthsRemaining)")
-                        .font(Theme.display(40))
+                        .font(Theme.display(digitSize * 40 / 104))
                         .foregroundStyle(Theme.grey)
                 }
             }
