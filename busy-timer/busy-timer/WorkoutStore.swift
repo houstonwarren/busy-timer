@@ -19,9 +19,8 @@ struct WorkoutDay: Identifiable {
 // MARK: - Workout storage
 
 /// Holds workout history and persists it as JSON in Application Support.
-/// An optional `HistoryBackup` mirrors every save outside the app sandbox
-/// and is restored from when the file is missing (fresh install after the
-/// app was deleted).
+/// An optional `HistoryBackup` mirrors every save to iCloud Key-Value Storage
+/// so history survives reinstalls and syncs across devices.
 @MainActor
 @Observable
 final class WorkoutStore {
@@ -34,6 +33,9 @@ final class WorkoutStore {
         self.fileURL = fileURL
         self.backup = backup
         load()
+        backup?.startObserving { [weak self] isInitialSync in
+            self?.handleExternalChange(isInitialSync: isInitialSync)
+        }
     }
 
     func add(_ workout: Workout) {
@@ -75,14 +77,85 @@ final class WorkoutStore {
         URL.applicationSupportDirectory.appending(path: "workouts.json")
     }
 
+    /// Load history from local disk and the backup store, reconciling them:
+    /// - Backup present: adopt backup workouts and update the local file if needed.
+    /// - Only non-empty local file present: keep local workouts and seed the empty backup.
+    /// - Neither present: start empty without writing to the backup.
     private func load() {
-        if let data = try? Data(contentsOf: fileURL) {
-            workouts = decode(data) ?? []
-        } else if let data = backup?.read(), let restored = decode(data) {
-            // No local file (fresh install) but a backup exists: restore it
-            // and re-materialize the local file.
-            workouts = restored
-            save()
+        let localData = try? Data(contentsOf: fileURL)
+        let localWorkouts = localData.flatMap(decode)
+        let backupData = backup?.read()
+        let backupWorkouts = backupData.flatMap(decode)
+
+        if let backupData, let backupWorkouts {
+            workouts = backupWorkouts
+            if backupWorkouts != localWorkouts {
+                writeLocalFile(backupData)
+            }
+        } else if let localData, let localWorkouts {
+            workouts = localWorkouts
+            // Seed an empty cloud store on upgrade so existing on-device history uploads immediately.
+            if !localWorkouts.isEmpty {
+                backup?.write(localData)
+            }
+        }
+    }
+
+    /// Apply an external change from the backup store.
+    /// - Initial sync merges local and remote workouts by ID so neither device loses history.
+    /// - Server or account changes adopt the remote snapshot so additions and deletions sync.
+    private func handleExternalChange(isInitialSync: Bool) {
+        guard let remoteData = backup?.read(), let remoteWorkouts = decode(remoteData) else {
+            return
+        }
+
+        if isInitialSync {
+            applyInitialSync(remoteWorkouts)
+            return
+        }
+
+        guard remoteWorkouts != workouts else { return }
+        workouts = remoteWorkouts
+        writeLocalFile(remoteData)
+    }
+
+    /// Merge initial cloud history with any workouts recorded locally before sync finished,
+    /// persisting locally and writing back to the cloud only when local had unique workouts.
+    private func applyInitialSync(_ remoteWorkouts: [Workout]) {
+        let merged = Self.mergeWorkouts(workouts, with: remoteWorkouts)
+        guard
+            merged != workouts || merged != remoteWorkouts,
+            let mergedData = encode(merged)
+        else {
+            return
+        }
+        workouts = merged
+        writeLocalFile(mergedData)
+        if merged != remoteWorkouts {
+            backup?.write(mergedData)
+        }
+    }
+
+    /// Combine two workout lists without duplicating IDs, ordered newest first.
+    /// Local [B(t2)] + remote [A(t1), B(t2), C(t3)] -> [C(t3), B(t2), A(t1)].
+    private static func mergeWorkouts(_ primary: [Workout], with secondary: [Workout]) -> [Workout] {
+        var seen = Set(primary.map(\.id))
+        var combined = primary
+        for workout in secondary where seen.insert(workout.id).inserted {
+            combined.append(workout)
+        }
+        return combined.sorted { $0.date > $1.date }
+    }
+
+    private func encode(_ workouts: [Workout]) -> Data? {
+        do {
+            let encoder = JSONEncoder()
+            encoder.dateEncodingStrategy = .iso8601
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            return try encoder.encode(workouts)
+        } catch {
+            assertionFailure("Failed to encode workout history: \(error)")
+            return nil
         }
     }
 
@@ -97,20 +170,21 @@ final class WorkoutStore {
         }
     }
 
-    private func save() {
+    private func writeLocalFile(_ data: Data) {
         do {
-            let encoder = JSONEncoder()
-            encoder.dateEncodingStrategy = .iso8601
-            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-            let data = try encoder.encode(workouts)
             try FileManager.default.createDirectory(
                 at: fileURL.deletingLastPathComponent(),
                 withIntermediateDirectories: true
             )
             try data.write(to: fileURL, options: .atomic)
-            backup?.write(data)
         } catch {
             assertionFailure("Failed to save workout history: \(error)")
         }
+    }
+
+    private func save() {
+        guard let data = encode(workouts) else { return }
+        writeLocalFile(data)
+        backup?.write(data)
     }
 }
