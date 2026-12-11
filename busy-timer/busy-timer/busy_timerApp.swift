@@ -1,8 +1,8 @@
 import SwiftUI
 
 @main
-struct busy_timerApp: App {
-    @State private var workoutStore = WorkoutStore(backup: KeychainBackup())
+struct BusyTimerApp: App {
+    @State private var workoutStore = WorkoutStore(backup: CloudKeyValueBackup())
 
     var body: some Scene {
         WindowGroup {

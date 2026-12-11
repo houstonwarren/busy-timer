@@ -82,6 +82,10 @@ screenshots:
                 shutil.copyfile(source / attachment["exportedFileName"], Path("scratch") / f"{name}.png")
     PY
 
+# Open this worktree's Xcode project.
+xcode:
+    open -a /Applications/Xcode.app {{project}}
+
 # Build, install, and launch in the Duo simulator.
 run:
     #!/usr/bin/env bash

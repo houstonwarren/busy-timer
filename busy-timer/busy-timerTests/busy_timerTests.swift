@@ -298,38 +298,187 @@ struct WorkoutStoreTests {
         #expect(reinstalled.workouts.map(\.completedReps) == [47])
     }
 
-    @Test func fileWinsOverBackupWhenBothExist() {
+    @Test func seedsEmptyBackupFromExistingLocalFileOnLoad() {
+        let url = temporaryStoreURL()
+        defer { try? FileManager.default.removeItem(at: url) }
+
+        // Pre-iCloud install: history exists only on disk.
+        WorkoutStore(fileURL: url).add(makeWorkout(completedReps: 42))
+
+        let backup = InMemoryBackup()
+        let upgraded = WorkoutStore(fileURL: url, backup: backup)
+        #expect(upgraded.workouts.map(\.completedReps) == [42])
+        #expect(backup.writeCount == 1)
+
+        // A second device restores those seeded workouts immediately.
+        let secondDevice = WorkoutStore(fileURL: temporaryStoreURL(), backup: backup)
+        #expect(secondDevice.workouts.map(\.completedReps) == [42])
+    }
+
+    @Test func emptyInstallDoesNotWriteEmptyBackupOnLoad() {
         let url = temporaryStoreURL()
         defer { try? FileManager.default.removeItem(at: url) }
         let backup = InMemoryBackup()
 
-        WorkoutStore(fileURL: url, backup: backup).add(makeWorkout(completedReps: 1))
-        // The file moves on without the backup (e.g. backup written by an
-        // older run): the local file is the source of truth.
-        WorkoutStore(fileURL: url).add(makeWorkout(completedReps: 2))
-
         let store = WorkoutStore(fileURL: url, backup: backup)
-        #expect(store.workouts.map(\.completedReps) == [2, 1])
+        #expect(store.workouts.isEmpty)
+        #expect(backup.writeCount == 0)
     }
 
-    @Test func keychainBackupRoundTrips() {
-        let backup = KeychainBackup(
-            service: "busy-timer-tests",
-            account: "round-trip-\(UUID().uuidString)"
+    @Test func backupWinsOverStaleLocalFileOnLoad() {
+        let urlA = temporaryStoreURL()
+        let urlB = temporaryStoreURL()
+        defer {
+            try? FileManager.default.removeItem(at: urlA)
+            try? FileManager.default.removeItem(at: urlB)
+        }
+        let backup = InMemoryBackup()
+
+        // Device A writes two workouts; Device B syncs them locally.
+        let deviceA = WorkoutStore(fileURL: urlA, backup: backup)
+        deviceA.add(makeWorkout(completedReps: 10))
+        deviceA.add(makeWorkout(completedReps: 20))
+        _ = WorkoutStore(fileURL: urlB, backup: backup)
+
+        // Device A deletes the newest workout while Device B is closed.
+        deviceA.delete(atOffsets: IndexSet(integer: 0))
+
+        let relaunchedB = WorkoutStore(fileURL: urlB, backup: backup)
+        #expect(relaunchedB.workouts.map(\.completedReps) == [10])
+        #expect(WorkoutStore(fileURL: urlB).workouts.map(\.completedReps) == [10])
+    }
+
+    @Test func serverChangeUpdatesOpenStoreWithoutEchoingBack() {
+        let url = temporaryStoreURL()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let backup = InMemoryBackup()
+
+        let store = WorkoutStore(fileURL: url, backup: backup)
+        store.add(makeWorkout(completedReps: 10))
+        let writesBeforeRemote = backup.writeCount
+
+        // Another device pushes a new snapshot to the shared cloud backup.
+        let otherDevice = WorkoutStore(fileURL: temporaryStoreURL(), backup: backup)
+        otherDevice.add(makeWorkout(completedReps: 25))
+        let writesAfterOtherDevice = backup.writeCount
+
+        backup.simulateExternalChange(isInitialSync: false)
+
+        #expect(store.workouts.map(\.completedReps) == [25, 10])
+        #expect(WorkoutStore(fileURL: url).workouts.map(\.completedReps) == [25, 10])
+        #expect(writesAfterOtherDevice == writesBeforeRemote + 1)
+        #expect(backup.writeCount == writesAfterOtherDevice)
+    }
+
+    @Test func initialSyncMergesLocalAndRemoteWorkoutsWithoutDuplicates() {
+        let urlLocal = temporaryStoreURL()
+        let urlRemote = temporaryStoreURL()
+        defer {
+            try? FileManager.default.removeItem(at: urlLocal)
+            try? FileManager.default.removeItem(at: urlRemote)
+        }
+
+        let shared = Workout(
+            date: Date(timeIntervalSince1970: 1_752_000_200),
+            burpeeType: .tenCount,
+            targetReps: 50,
+            completedReps: 20,
+            secondsPerRep: 24
         )
+        let olderLocal = Workout(
+            date: Date(timeIntervalSince1970: 1_752_000_100),
+            burpeeType: .sixCount,
+            targetReps: 50,
+            completedReps: 10,
+            secondsPerRep: 24
+        )
+        let newerRemote = Workout(
+            date: Date(timeIntervalSince1970: 1_752_000_300),
+            burpeeType: .tenCount,
+            targetReps: 50,
+            completedReps: 30,
+            secondsPerRep: 24
+        )
+
+        let backup = InMemoryBackup()
+        let localStore = WorkoutStore(fileURL: urlLocal, backup: backup)
+        localStore.add(olderLocal)
+        localStore.add(shared)
+
+        // Remote iCloud initial sync arrives with a newer workout plus the shared one.
+        let remoteSeed = WorkoutStore(fileURL: urlRemote)
+        remoteSeed.add(shared)
+        remoteSeed.add(newerRemote)
+        backup.data = try? Data(contentsOf: urlRemote)
+
+        backup.simulateExternalChange(isInitialSync: true)
+
+        #expect(localStore.workouts == [newerRemote, shared, olderLocal])
+        #expect(WorkoutStore(fileURL: urlLocal).workouts == [newerRemote, shared, olderLocal])
+        let thirdDevice = WorkoutStore(fileURL: temporaryStoreURL(), backup: backup)
+        #expect(thirdDevice.workouts == [newerRemote, shared, olderLocal])
+    }
+
+    @Test func cloudKeyValueBackupRoundTripsAndFiltersNotifications() {
+        let key = "workout-history-test-\(UUID().uuidString)"
+        let center = NotificationCenter()
+        let store = NSUbiquitousKeyValueStore.default
+        defer { store.removeObject(forKey: key) }
+
+        let backup = CloudKeyValueBackup(store: store, key: key, notificationCenter: center)
         let payload = Data("workout-history-test".utf8)
         backup.write(payload)
         #expect(backup.read() == payload)
 
-        let updated = Data("workout-history-test-2".utf8)
-        backup.write(updated)
-        #expect(backup.read() == updated)
+        var received: [Bool] = []
+        backup.startObserving { isInitialSync in
+            received.append(isInitialSync)
+        }
+
+        func post(reason: Int, keys: [String]? = nil) {
+            var userInfo: [AnyHashable: Any] = [NSUbiquitousKeyValueStoreChangeReasonKey: reason]
+            if let keys {
+                userInfo[NSUbiquitousKeyValueStoreChangedKeysKey] = keys
+            }
+            center.post(
+                name: NSUbiquitousKeyValueStore.didChangeExternallyNotification,
+                object: store,
+                userInfo: userInfo
+            )
+        }
+
+        post(reason: NSUbiquitousKeyValueStoreServerChange, keys: [key])
+        post(reason: NSUbiquitousKeyValueStoreInitialSyncChange, keys: [key])
+        post(reason: NSUbiquitousKeyValueStoreAccountChange)
+        // Ignored: unrelated key and quota violation.
+        post(reason: NSUbiquitousKeyValueStoreServerChange, keys: ["unrelated-key"])
+        post(reason: NSUbiquitousKeyValueStoreQuotaViolationChange, keys: [key])
+
+        #expect(received == [false, true, false])
     }
 }
 
 /// Test double for `HistoryBackup`.
+@MainActor
 private final class InMemoryBackup: HistoryBackup {
     var data: Data?
+    private(set) var writeCount = 0
+    private var observers: [@MainActor (_ isInitialSync: Bool) -> Void] = []
+
     func read() -> Data? { data }
-    func write(_ data: Data) { self.data = data }
+
+    func write(_ data: Data) {
+        self.data = data
+        writeCount += 1
+    }
+
+    func startObserving(_ onChange: @escaping @MainActor (_ isInitialSync: Bool) -> Void) {
+        observers.append(onChange)
+    }
+
+    func simulateExternalChange(isInitialSync: Bool) {
+        for observer in observers {
+            observer(isInitialSync)
+        }
+    }
 }
